@@ -18,9 +18,20 @@ static class Tests {
     struct RECT { public int Left,Top,Right,Bottom; }
     static int count;
     static void Assert(bool result,string label){Program.Log("check_"+label,result?0:1);if(!result)throw new Exception(label);count++;}
+    [STAThread] public static int Main(string[] args){
+        string folder=Path.GetFullPath(args[0]);
+        try{
+            Program.StartLog(folder);
+            var app=new Application();
+            return Run(folder);
+        }catch(Exception ex){
+            File.WriteAllText(Path.Combine(folder,"error.txt"),ex.ToString());
+            return 1;
+        }
+    }
     public static int Run(string folder){
         RenderOptions.ProcessRenderMode=RenderMode.SoftwareOnly;
-        var f=new Form(true,false);var w=f.Win;
+        var f=new Form(true);var w=f.Win;
         w.ShowInTaskbar=false;w.ShowActivated=false;w.WindowStartupLocation=WindowStartupLocation.Manual;
         w.Left=-5000;w.Top=-5000;w.Show();w.UpdateLayout();
         IntPtr hwnd=new WindowInteropHelper(w).Handle;SetWindowPos(hwnd,IntPtr.Zero,-5000,-5000,0,0,0x15);
@@ -55,7 +66,8 @@ static class Tests {
         pass.Password="mock-secret";show.IsChecked=true;
         Assert(clear.Text=="mock-secret"&&clear.IsVisible&&!pass.IsVisible,"reveal");
         show.IsChecked=false;Assert(clear.Text==""&&pass.Password=="mock-secret","hide");
-        boot.IsChecked=true;auto.IsChecked=false;Assert(!boot.IsEnabled&&!boot.IsChecked.Value,"no_boot");
+        boot.IsChecked=true;Assert(boot.IsChecked==true&&user.Text.Length>0&&pass.Password=="mock-secret"&&f.Get<TextBlock>("Hint").Text.Contains("所有使用者"),"boot_keeps_input");
+        auto.IsChecked=false;Assert(!boot.IsEnabled&&!boot.IsChecked.Value,"no_boot");
         auto.IsChecked=true;boot.IsChecked=true;keep.IsChecked=false;
         Assert(!auto.IsEnabled&&!retry.IsEnabled&&!retry.IsChecked.Value&&!boot.IsEnabled&&!auto.IsChecked.Value&&!boot.IsChecked.Value,"one_time_only");
         f.Submit().GetAwaiter().GetResult();Assert(msg.Text.Contains("模擬"),"mock_submission");

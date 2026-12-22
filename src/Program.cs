@@ -20,30 +20,35 @@ using System.Runtime.InteropServices;
 [assembly:AssemblyTitle("PPPoE Dialer")]
 [assembly:AssemblyCompany("YangMieh")]
 static class Program {
-    public const string VERSION="1.0.1";
+    public const string VERSION="1.0.3";
     static string logfile;
     public static void Log(string what,int code){
         try{lock(typeof(Program))File.AppendAllText(logfile,"{\"time\":\""+DateTime.Now.ToString("o")+"\",\"version\":\""+VERSION+"\",\"event\":\""+what+"\",\"code\":"+code+"}\r\n",Encoding.UTF8);}catch{}
     }
+    internal static void StartLog(string folder){
+        Directory.CreateDirectory(folder);
+        logfile=Path.Combine(folder,DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+"-"+Process.GetCurrentProcess().Id+".jsonl");
+        Log("start",0);
+    }
     [STAThread] public static int Main(string[] args){
         string mode=args.FirstOrDefault()??"";
-        bool test=mode=="--test";
         bool system=WindowsIdentity.GetCurrent().IsSystem;
+        bool background=mode=="--boot"||mode=="--login";
+        if(!background&&(system||mode!=""))return 2;
+        if(!system&&!Options.Admin){
+            if(!background)MessageBox.Show("請以系統管理員身分開啟。","寬頻自動撥號");
+            return 5;
+        }
         try{
-            var folder=test?Path.GetFullPath(args[1]):Path.Combine(Environment.GetFolderPath(system?Environment.SpecialFolder.ProgramFiles:Environment.SpecialFolder.LocalApplicationData),"YangMieh.PPPoEDialer","logs");
-            Directory.CreateDirectory(folder);
-            logfile=Path.Combine(folder,DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+"-"+Process.GetCurrentProcess().Id+".jsonl");
-            Log("start",0);
-            if(mode=="--boot"||mode=="--login"){Worker.Run(mode=="--boot");return 0;}
-            if(system)return 2;
+            StartLog(Path.Combine(Environment.GetFolderPath(system?Environment.SpecialFolder.ProgramFiles:Environment.SpecialFolder.LocalApplicationData),"YangMieh.PPPoEDialer","logs"));
+            Log(system?"system_start":"admin_start",background?1:0);
+            if(background){Worker.Run(mode=="--boot");return 0;}
             var app=new Application();
-            if(test)return Tests.Run(folder);
-            var f=new Form(false,mode=="--setup");
+            var f=new Form(false);
             app.Run(f.Win);return 0;
         }catch(Exception ex){
             Log("fatal",ex.HResult);
-            if(test){File.WriteAllText(Path.Combine(args[1],"error.txt"),ex.ToString());return 1;}
-            if(!system && (mode==""||mode=="--setup"))MessageBox.Show("無法啟動，請確認系統環境。錯誤碼 "+ex.HResult,"寬頻自動撥號");
+            if(!background)MessageBox.Show("無法啟動，請確認系統環境。錯誤碼 "+ex.HResult,"寬頻自動撥號");
             return 1;
         }
     }
@@ -67,7 +72,7 @@ sealed class Form {
     string Password {get{return show.IsChecked==true?visible.Text:secret.Password;}}
     bool Retain {get{return remember.IsChecked==true;}}
     bool All {get{return boot.IsChecked==true;}}
-    public Form(bool mock,bool setup){
+    public Form(bool mock){
         test=mock;
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Main.xaml"))Win=(Window)XamlReader.Load(stream);
         Win.Height=Math.Min(Win.Height,SystemParameters.WorkArea.Height);
@@ -83,7 +88,6 @@ sealed class Form {
         remember.Checked+=delegate{Refresh();};remember.Unchecked+=delegate{Refresh();};
         auto.Checked+=delegate{Refresh();};auto.Unchecked+=delegate{Refresh();};
         boot.Checked+=delegate{Refresh();};boot.Unchecked+=delegate{Refresh();};
-        boot.Click+=delegate{if(All&&!test&&!Options.Admin){boot.IsChecked=false;Elevate();}};
         create.Checked+=delegate{Mode();};existing.Checked+=delegate{Mode();};
         choices.SelectionChanged+=delegate{if(!IsNew)SelectEntry();};
         go.Click+=async delegate{await Submit();};
@@ -110,11 +114,10 @@ sealed class Form {
             }catch(Exception ex){Error(ex);}
         }
         choices.ItemsSource=items;entry.Text=Suggest(items,"寬頻連線");
-        if(previous!=null&&!setup){
+        if(previous!=null){
             var found=items.FirstOrDefault(i=>i.Id==previous.Item.Id);
             if(found!=null){choices.SelectedItem=found;existing.IsChecked=true;}
         }
-        if(setup){boot.IsChecked=true;Status("登入前模式會建立所有使用者可用的連線。",1);}
         Refresh();Hints();
     }
     public static string Suggest(List<Profile> list,string name){
@@ -138,7 +141,7 @@ sealed class Form {
         if(!Retain){auto.IsChecked=false;retry.IsChecked=false;}
         if(auto.IsChecked!=true)boot.IsChecked=false;
         auto.IsEnabled=retry.IsEnabled=Retain;boot.IsEnabled=Retain&&auto.IsChecked==true;
-        hint.Text=!Retain?"單次連線，不儲存帳密或自動重撥":All?"共用連線，需系統管理員權限":"未勾選時，登入 Windows 後才撥號";
+        hint.Text=!Retain?"單次連線，不儲存帳密或自動重撥":All?"開機時撥號，所有使用者都能使用此連線":"未勾選時，登入 Windows 後才撥號";
         go.Content=IsNew?"建立並連線":"套用並連線";
         Hints();
     }
@@ -164,7 +167,7 @@ sealed class Form {
                 remember.IsChecked=opt.Remember;auto.IsChecked=opt.Auto;retry.IsChecked=opt.Retry;
                 boot.IsChecked=q.Shared&&opt.Auto;
             }else{boot.IsChecked=q.Shared&&auto.IsChecked==true;}
-            if(Retain&&(!q.Shared||Options.Admin)){
+            if(Retain){
                 try{savedUser=Ras.SavedUser(q);user.Text=savedUser;}catch(Exception){savedUser="";}
             }
             int s=Ras.State(q);Status(s==1?"已連線":s==2?"連線處理中":"尚未連線",s==1?2:0);
@@ -182,11 +185,6 @@ sealed class Form {
         Status(d!=null||ex.GetType()==typeof(Exception)?ex.Message:"操作失敗，請檢查權限與服務。錯誤碼 "+ex.HResult,1);
     }
     bool Ask(string msg){return MessageBox.Show(Win,msg,"寬頻自動撥號",MessageBoxButton.YesNo,MessageBoxImage.None,MessageBoxResult.No)==MessageBoxResult.Yes;}
-    void Elevate(){
-        if(!Ask("登入前模式須以系統管理員身分開啟，所有使用者都能使用共用連線。重新開啟後需再輸入帳密。要繼續嗎？"))return;
-        try{Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,"--setup"){UseShellExecute=true,Verb="runas"});Win.Close();}
-        catch(System.ComponentModel.Win32Exception){Status("未取得授權，已保留原設定。",1);}
-    }
     void Add(ContextMenu m,string title,Action fn){
         var mi=new MenuItem{Header=title,Padding=new Thickness(9,6,9,6)};
         mi.Click+=delegate{try{fn();}catch(Exception e){Error(e);}};m.Items.Add(mi);
@@ -197,7 +195,6 @@ sealed class Form {
         foreach(bool a in new[]{false,true}){
             var opt=Options.Read(a);if(opt==null)continue;
             bool all=a;string prefix=a?"共用｜":"個人｜";
-            if(a&&!Options.Admin){Add(menu,"以管理員身分管理共用設定",Elevate);continue;}
             if(opt.Remember)Add(menu,prefix+"忘記已儲存的帳密",delegate{
                 if(!Ask("清除「"+opt.Item.Name+"」的"+(all?"共用":"個人")+"帳密並停用自動撥號？現有連線不會中斷。"))return;
                 Options.Forget(opt);if(Selected!=null&&Selected.Id==opt.Item.Id){Clear();remember.IsChecked=false;}
@@ -209,7 +206,7 @@ sealed class Form {
             }
         }
         Add(menu,"重新整理連線清單",delegate{items=Ras.Profiles();choices.ItemsSource=items;create.IsChecked=true;Mode();});
-        Add(menu,"開啟記錄資料夾",delegate{Process.Start("explorer.exe","\""+Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"YangMieh.PPPoEDialer","logs")+"\"");});
+        Add(menu,"開啟記錄資料夾",delegate{Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe"),"\""+Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"YangMieh.PPPoEDialer","logs")+"\"");});
         manage.ContextMenu=menu;menu.PlacementTarget=manage;menu.Placement=System.Windows.Controls.Primitives.PlacementMode.Bottom;menu.IsOpen=true;
     }
     public static void Validate(string name,string account,string password,bool reuse){
@@ -229,8 +226,11 @@ sealed class Form {
             if(test){Status("模擬連線完成",2);return;}
             if(!IsNew&&p==null)throw new Exception("請選擇連線");
             if(add&&items.Any(i=>String.Equals(i.Name,name,StringComparison.OrdinalIgnoreCase)))throw new Exception("名稱已使用，請修改名稱或選用現有連線");
+            if(!shared&&!Options.SameDesktopAccount()){
+                Program.Log("different_desktop_account",1);
+                throw new Exception("請用登入中的管理員帳戶設定個人連線，或改用登入前共用連線。");
+            }
             var other=Options.Read(!shared);
-            if((shared||other!=null&&other.Enabled&&other.Machine)&&!Options.Admin){Elevate();return;}
             if(All&&p!=null&&!p.Shared)throw new Exception("請在「新增連線」建立共用連線，原連線會保留。");
             if(!All&&p!=null&&p.Shared&&(auto.IsChecked==true||retry.IsChecked==true))throw new Exception("登入後模式請新增個人連線，或勾選登入前連線。");
             if(shared&&!Ask("這是共用連線，所有使用者都可以使用。確定要套用設定嗎？"))return;
@@ -257,7 +257,7 @@ sealed class Form {
                 if(!keep&&!add)Ras.Save(p,null,null,true);
                 try{o.Apply();}catch(Exception e){
                     Program.Log("schedule_error",e.HResult);
-                    throw new Exception("已連線，但未能套用排程。請檢查權限，錯誤碼 "+e.HResult);
+                    throw new Exception("已連線，自動設定未完成。錯誤碼 0x"+e.HResult.ToString("X8"));
                 }
             });
             Program.Log("apply_ok",0);previous=o;
