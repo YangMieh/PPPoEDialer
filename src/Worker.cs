@@ -131,7 +131,8 @@ sealed class Options {
         dynamic def=BuildDefinition(scheduler,Machine,sid,kind,exe);
         dynamic job=root.RegisterTaskDefinition(TaskName(Machine),def,6,sid,null,kind,null);
         Disable(other);Write();
-        if(Retry)job.Run(null);
+        // Personal redial stays in the current window. Only SYSTEM needs a separate worker.
+        if(Machine&&Retry)job.Run(null);
         Program.Log("task_registered",Machine?1:0);
     }
 }
@@ -157,7 +158,7 @@ static class Worker {
              a.NetworkInterfaceType==NetworkInterfaceType.GigabitEthernet||a.NetworkInterfaceType==NetworkInterfaceType.FastEthernetT));
     }
     public static void Run(bool machine){
-        if(machine!=WindowsIdentity.GetCurrent().IsSystem)return;
+        if(!machine||!WindowsIdentity.GetCurrent().IsSystem)return;
         var policy=new RetryPolicy();string token=null;DateTime next=DateTime.MinValue;
         while(true){
             var o=Options.Read(machine);if(o==null||!o.Enabled)return;

@@ -92,7 +92,7 @@
  <TextBlock Text="自動連線設定" FontSize="15" FontWeight="Bold" Margin="0,0,0,12"/>
  <CheckBox x:Name="Auto" Content="開機自動撥號" IsChecked="True"/>
  <Grid Margin="7,10,0,0"><Path Stroke="#C3D1E6" StrokeThickness="1.5" Data="M1,0 V10 H13"/><CheckBox Margin="21,0,0,0" x:Name="Boot" Content="登入 Windows 前就連線"/></Grid>
- <TextBlock x:Name="Hint" Margin="53,4,0,0" Text="未勾選時，登入 Windows 後才撥號" Foreground="#617694" FontSize="12"/>
+ <TextBlock x:Name="Hint" Margin="53,4,0,0" Text="登入後開啟程式，倒數 10 秒自動撥號" Foreground="#617694" FontSize="12"/>
  <Border Background="#E6EDF6" Height="1" Margin="0,12"/>
  <CheckBox x:Name="Retry" Content="斷線自動重撥" IsChecked="True"/>
  </StackPanel></Border>

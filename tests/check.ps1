@@ -8,11 +8,11 @@ $qa
 # Compile the off-screen mock separately. The shipping EXE has no test entry point.
 $fw=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $ui=Join-Path $qa 'DialerUiTests.exe'
-$refs=@('System.dll','System.Core.dll','System.Drawing.dll','Microsoft.CSharp.dll','System.Xaml.dll',"$fw\WPF\WindowsBase.dll","$fw\WPF\PresentationFramework.dll","$fw\WPF\PresentationCore.dll") | ForEach-Object {"/reference:$_"}
-& "$fw\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /main:Tests /resource:src\Main.xaml,Main.xaml "/out:$ui" $refs src\Program.cs src\Worker.cs src\Ras.cs tests\Tests.cs
+$refs=@('System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Forms.dll','Microsoft.CSharp.dll','System.Xaml.dll',"$fw\WPF\WindowsBase.dll","$fw\WPF\PresentationFramework.dll","$fw\WPF\PresentationCore.dll") | ForEach-Object {"/reference:$_"}
+& "$fw\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /main:Tests /win32icon:Assets\app.ico /resource:src\Main.xaml,Main.xaml "/out:$ui" $refs src\Program.cs src\Tray.cs src\Worker.cs src\Ras.cs tests\Tests.cs
 if($LASTEXITCODE){throw 'UI harness compilation failed'}
 $proc=Start-Process -FilePath $ui -ArgumentList ('"{0}"' -f $qa) -PassThru -WindowStyle Hidden
-if(!$proc.WaitForExit(30000)){throw 'Test timed out'}
+if(!$proc.WaitForExit(50000)){throw 'Test timed out'}
 if($proc.ExitCode -ne 0){Get-Content -LiteralPath (Join-Path $qa 'error.txt') -Encoding UTF8;throw 'Test failed'}
 Get-Content -LiteralPath (Join-Path $qa 'result.txt') -Encoding UTF8
 $lines=Get-Content -Path "$qa\*.jsonl" -Encoding UTF8

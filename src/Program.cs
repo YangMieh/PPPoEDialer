@@ -20,7 +20,7 @@ using System.Runtime.InteropServices;
 [assembly:AssemblyTitle("PPPoE Dialer")]
 [assembly:AssemblyCompany("YangMieh")]
 static class Program {
-    public const string VERSION="1.0.3";
+    public const string VERSION="1.0.4";
     static string logfile;
     public static void Log(string what,int code){
         try{lock(typeof(Program))File.AppendAllText(logfile,"{\"time\":\""+DateTime.Now.ToString("o")+"\",\"version\":\""+VERSION+"\",\"event\":\""+what+"\",\"code\":"+code+"}\r\n",Encoding.UTF8);}catch{}
@@ -34,7 +34,7 @@ static class Program {
         string mode=args.FirstOrDefault()??"";
         bool system=WindowsIdentity.GetCurrent().IsSystem;
         bool background=mode=="--boot"||mode=="--login";
-        if(!background&&(system||mode!=""))return 2;
+        if((mode!=""&&!background)||system!=(mode=="--boot"))return 2;
         if(!system&&!Options.Admin){
             if(!background)MessageBox.Show("請以系統管理員身分開啟。","寬頻自動撥號");
             return 5;
@@ -42,18 +42,34 @@ static class Program {
         try{
             StartLog(Path.Combine(Environment.GetFolderPath(system?Environment.SpecialFolder.ProgramFiles:Environment.SpecialFolder.LocalApplicationData),"YangMieh.PPPoEDialer","logs"));
             Log(system?"system_start":"admin_start",background?1:0);
-            if(background){Worker.Run(mode=="--boot");return 0;}
+            if(system){Worker.Run(true);return 0;}
+            bool login=mode=="--login";
+            if(login){
+                var o=Options.Read(false);
+                var shared=Options.Read(true);
+                if(o==null||!o.Enabled||(shared!=null&&shared.Enabled)){
+                    Log("login_inactive",0);return 0;
+                }
+            }
             var app=new Application();
-            var f=new Form(false);
-            app.Run(f.Win);return 0;
+            System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall=false;
+            using(var instance=new DesktopInstance()){
+                if(!instance.First){instance.Signal(login);return 0;}
+                var f=new Form(false);
+                f.AttachTray(login);
+                app.SessionEnding+=delegate{f.SessionEnding();};
+                instance.Listen(f);
+                app.Run(f.Win);
+            }
+            return 0;
         }catch(Exception ex){
             Log("fatal",ex.HResult);
-            if(!background)MessageBox.Show("無法啟動，請確認系統環境。錯誤碼 "+ex.HResult,"寬頻自動撥號");
+            if(!system)MessageBox.Show("無法啟動，請確認系統環境。錯誤碼 "+ex.HResult,"寬頻自動撥號");
             return 1;
         }
     }
 }
-sealed class Form {
+sealed partial class Form {
     public Window Win;
     public T Get<T>(string name) where T:class{return (T)Win.FindName(name);}
     TextBox entry,user,visible;
@@ -93,19 +109,6 @@ sealed class Form {
         go.Click+=async delegate{await Submit();};
         manage.Click+=delegate{try{Menu();}catch(Exception ex){Error(ex);}};
         Win.Deactivated+=delegate{show.IsChecked=false;};
-        if(!test){
-            var watch=new DispatcherTimer{Interval=TimeSpan.FromSeconds(4)};
-            watch.Tick+=delegate{
-                if(busy||IsNew||Selected==null)return;
-                if(status.Text!="已連線"&&status.Text!="尚未連線"&&status.Text!="連線處理中"&&!status.Text.StartsWith("已連線，"))return;
-                try{int s=Ras.State(Selected);
-                    if(s==0&&Options.Flag(Selected.Shared,"Paused"))Status("自動撥號已暫停，請檢查設定。",1);
-                    else Status(s==1?"已連線":s==2?"連線處理中":"尚未連線",s==1?2:0);
-                }catch(Exception e){Error(e);}
-            };
-            watch.Start();Win.Closed+=delegate{watch.Stop();};
-        }
-        Win.Closing+=delegate(object sender,System.ComponentModel.CancelEventArgs e){if(busy){e.Cancel=true;Status("正在處理，請等候撥號完成。",1);}};
         if(!test) {
             try{
                 items=Ras.Profiles();
@@ -141,7 +144,7 @@ sealed class Form {
         if(!Retain){auto.IsChecked=false;retry.IsChecked=false;}
         if(auto.IsChecked!=true)boot.IsChecked=false;
         auto.IsEnabled=retry.IsEnabled=Retain;boot.IsEnabled=Retain&&auto.IsChecked==true;
-        hint.Text=!Retain?"單次連線，不儲存帳密或自動重撥":All?"開機時撥號，所有使用者都能使用此連線":"未勾選時，登入 Windows 後才撥號";
+        hint.Text=!Retain?"單次連線，不儲存帳密或自動重撥":auto.IsChecked!=true?"已關閉開機自動撥號":All?"開機時撥號，所有使用者都能使用此連線":"登入後開啟程式，倒數 10 秒自動撥號";
         go.Content=IsNew?"建立並連線":"套用並連線";
         Hints();
     }
@@ -176,7 +179,7 @@ sealed class Form {
         Refresh();
     }
     void Status(string msg,int kind){
-        var c=(SolidColorBrush)new BrushConverter().ConvertFromString(kind==2?"#098168":kind==1?"#AF471D":"#475E7D");
+        var c=(SolidColorBrush)new BrushConverter().ConvertFromString(kind==2?"#098168":kind==1?"#AF471D":kind==3?"#155BB9":"#475E7D");
         status.Text=msg;status.ToolTip=msg;status.Foreground=c;
         Get<System.Windows.Shapes.Ellipse>("Dot").Fill=c;
     }
@@ -197,12 +200,12 @@ sealed class Form {
             bool all=a;string prefix=a?"共用｜":"個人｜";
             if(opt.Remember)Add(menu,prefix+"忘記已儲存的帳密",delegate{
                 if(!Ask("清除「"+opt.Item.Name+"」的"+(all?"共用":"個人")+"帳密並停用自動撥號？現有連線不會中斷。"))return;
-                Options.Forget(opt);if(Selected!=null&&Selected.Id==opt.Item.Id){Clear();remember.IsChecked=false;}
+                Options.Forget(opt);StopWatching(all);if(Selected!=null&&Selected.Id==opt.Item.Id){Clear();remember.IsChecked=false;}
                 Status("已清除帳密並停用自動撥號。",0);
             });
             if(opt.Enabled){
-                Add(menu,prefix+"暫停自動撥號",delegate{Options.Pause(all,true);Status("已暫停。按「套用並連線」可恢復。",0);});
-                Add(menu,prefix+"停用自動啟動與重撥",delegate{Options.Stop(all);auto.IsChecked=retry.IsChecked=false;Status("已停用自動啟動與重撥。",0);});
+                Add(menu,prefix+"暫停自動撥號",delegate{Options.Pause(all,true);StopWatching(all);Status("已暫停。按「套用並連線」可恢復。",0);});
+                Add(menu,prefix+"停用自動啟動與重撥",delegate{Options.Stop(all);StopWatching(all);auto.IsChecked=retry.IsChecked=false;Status("已停用自動啟動與重撥。",0);});
             }
         }
         Add(menu,"重新整理連線清單",delegate{items=Ras.Profiles();choices.ItemsSource=items;create.IsChecked=true;Mode();});
@@ -214,8 +217,18 @@ sealed class Form {
         if(String.IsNullOrWhiteSpace(account)||account.Length>256)throw new Exception("請輸入寬頻帳號");
         if(!reuse&&String.IsNullOrEmpty(password))throw new Exception("請輸入寬頻密碼");
     }
+    // Manual and login attempts share the same RAS checks, without re-saving settings on login.
+    static void Connect(Profile p,string account,string pass,bool changingCredentials){
+        Ras.Verify(p);
+        int current=Ras.State(p);
+        if(current==2)throw new DialError(600,"正在撥號，請稍後再試");
+        if(current==1&&changingCredentials)throw new Exception("目前已連線。若要更換帳密，請先中斷此連線。");
+        if(current==0)Ras.Dial(p,account,pass);
+    }
     public async Task Submit(){
-        if(busy)return;
+        if(busy||exiting||submitting)return;
+        CancelCountdown();
+        submitting=true;
         var p=IsNew?null:Selected;bool add=p==null;
         bool keep=Retain;bool shared=All||(p!=null&&p.Shared);
         string account=user.Text.Trim(),pass=Password;
@@ -238,7 +251,7 @@ sealed class Form {
             if(!keep&&!add&&!Ask("這次僅手動撥號。成功後會清除這條連線已儲存的帳密並停用本工具的自動撥號，確定繼續嗎？"))return;
             if(other!=null&&other.Enabled&&!Ask("新設定會停用原本的自動撥號排程。確定切換嗎？"))return;
             var o=new Options{Remember=keep,Auto=auto.IsChecked==true,Retry=retry.IsChecked==true};
-            busy=true;((UIElement)Win.Content).IsEnabled=false;show.IsChecked=false;
+            SetBusy(true);
             Status(add?"正在建立 PPPoE 連線…":"正在檢查連線…",0);
             if(add){
                 p=await Task.Run(()=>Ras.Create(name,shared));
@@ -248,11 +261,7 @@ sealed class Form {
             }
             o.Item=p;Status("正在連線，請稍候…",0);
             await Task.Run(delegate{
-                Ras.Verify(p);
-                int current=Ras.State(p);
-                if(current==2)throw new Exception("正在撥號，請稍後再試");
-                if(current==1&&keep&&!reuse)throw new Exception("目前已連線。若要更換帳密，請先中斷此連線。");
-                if(current==0)Ras.Dial(p,account,reuse?null:pass);
+                Connect(p,account,reuse?null:pass,keep&&!reuse);
                 if(keep&&!reuse)Ras.Save(p,account,pass,false);
                 if(!keep&&!add)Ras.Save(p,null,null,true);
                 try{o.Apply();}catch(Exception e){
@@ -261,14 +270,16 @@ sealed class Form {
                 }
             });
             Program.Log("apply_ok",0);previous=o;
+            Watch(o,false,true);
             Clear();if(keep){savedUser=account;user.Text=account;}
             Status(keep?"已連線，設定已套用。":"已連線，本次未儲存帳密。",2);
+            Connected(true);
         }catch(Exception e){
             if(!test&&keep&&p!=null&&busy){
                 try{savedUser=Ras.SavedUser(p);Hints();}catch{}
             }
             Error(e);
         }
-        finally{pass=null;busy=false;((UIElement)Win.Content).IsEnabled=true;}
+        finally{pass=null;submitting=false;SetBusy(false);}
     }
 }
