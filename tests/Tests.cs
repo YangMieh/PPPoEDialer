@@ -92,8 +92,10 @@ static class Tests {
         Assert(!saved.Enabled,"no_task_without_remember");
         saved.Remember=true;Assert(saved.Enabled,"task_with_remember");
         Assert(new Options{Remember=true,Auto=false,Retry=false}.Enabled==false,"save_only");
-        Form.Validate("測試","sample@example.invalid","",true);
-        Assert(true,"saved_handle_allowed");
+        bool empty=false;
+        try{Form.Validate("測試","sample@example.invalid","");}catch(Exception){empty=true;}
+        Assert(empty,"empty_password_rejected");
+        VaultTests(folder);
         TrayTests(folder);
         w.Close();
         File.WriteAllText(Path.Combine(folder,"result.txt"),"PASS "+count+" version "+Program.VERSION);
@@ -121,6 +123,54 @@ static class Tests {
         var enc=new PngBitmapEncoder();enc.Frames.Add(BitmapFrame.Create(rt));
         using(var stream=File.Create(path))enc.Save(stream);
     }
+    static void VaultTests(string folder){
+        var pair=new DialCredentials("sample@example.invalid","mock-secret 中文 !TEST! ");
+        foreach(bool machine in new[]{false,true}){
+            string label=machine?"shared_":"personal_";
+            var profile=new Profile{Name="測試",Id=Guid.NewGuid(),Shared=machine};
+            var store=new CredentialStore(folder,machine);
+            var acl=CredentialStore.Permissions(machine);
+            CredentialStore.CheckAccess(acl,machine);
+            Assert(acl.AreAccessRulesProtected,label+"private_acl");
+            acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                new System.Security.Principal.SecurityIdentifier("S-1-1-0"),System.Security.AccessControl.FileSystemRights.Read,
+                System.Security.AccessControl.AccessControlType.Allow));
+            bool refused=false;
+            try{CredentialStore.CheckAccess(acl,machine);}catch(UnauthorizedAccessException){refused=true;}
+            Assert(refused,label+"reject_broad_acl");
+            var blob=store.Protect(profile,pair);
+            var saved=store.Unprotect(profile,blob);
+            Assert(saved.Account==pair.Account&&saved.Password==pair.Password,label+"dpapi_roundtrip");
+            Assert(!System.Text.Encoding.Unicode.GetString(blob).Contains("mock-secret"),label+"no_plaintext");
+            var wrong=new Profile{Shared=machine,Id=Guid.NewGuid()};
+            bool bad=false;
+            try{store.Unprotect(wrong,blob);}catch(System.Security.Cryptography.CryptographicException){bad=true;}
+            Assert(bad,label+"reject_wrong_profile");
+            blob[blob.Length-1]^=1;bad=false;
+            try{store.Unprotect(profile,blob);}catch(System.Security.Cryptography.CryptographicException){bad=true;}
+            Assert(bad,label+"reject_tamper");
+            if(machine){
+                int dials=0;
+                byte[] packet=store.Protect(profile,pair);
+                Worker.DialStored(profile,q=>store.Unprotect(q,packet),(q,u,pw)=>{
+                    Assert(q==profile&&u==pair.Account&&pw==pair.Password,"boot_uses_explicit_pair");dials++;
+                });
+                bool stopped=false;
+                try{Worker.DialStored(profile,q=>store.Unprotect(q,blob),delegate{dials++;});}
+                catch(System.Security.Cryptography.CryptographicException){stopped=true;}
+                Assert(stopped&&dials==1,"boot_rejects_corrupt_pair");
+                if(!Options.Admin){Program.Log("test_machine_disk_needs_admin",1);continue;}
+            }
+            var disk=new CredentialStore(Path.Combine(folder,label),machine);
+            Assert(disk.Load(profile)==null,label+"empty");
+            disk.Save(profile,pair);
+            Assert(disk.Required(profile).Password==pair.Password,label+"disk_read");
+            disk.Save(profile,new DialCredentials(pair.Account,"mock-secret-2"));
+            Assert(disk.Required(profile).Password=="mock-secret-2",label+"disk_update");
+            disk.Forget();
+            Assert(disk.Load(profile)==null,label+"forget");
+        }
+    }
     static void TrayTests(string folder){
         var f=new Form(true);
         var w=f.Win;
@@ -135,16 +185,31 @@ static class Tests {
         var pending=new System.Threading.Tasks.TaskCompletionSource<bool>();
         var time=new System.Diagnostics.Stopwatch();
         long dialAt=-1;
-        f.DialSaved=delegate(Profile item){calls++;dialAt=time.ElapsedMilliseconds;return pending.Task;};
+        int clicks=0,loads=0;
+        var go=f.Get<Button>("Go");var field=f.Get<PasswordBox>("Secret");
+        var user=f.Get<TextBox>("User");
+        var testVault=new CredentialStore(Path.Combine(folder,"login"),false);
+        testVault.Save(p,new DialCredentials("sample@example.invalid","mock-secret"));
+        f.ReadSaved=profile=>{loads++;return testVault.Required(profile);};
+        f.ConnectAsync=delegate(Profile item,string account,string password,bool changing){
+            calls++;dialAt=time.ElapsedMilliseconds;
+            Assert(item==p&&account=="sample@example.invalid"&&password=="mock-secret"&&!changing,"login_explicit_credentials");
+            return pending.Task;
+        };
+        go.Click+=delegate{clicks++;Assert(user.Text=="sample@example.invalid"&&field.Password=="mock-secret"&&
+            !f.Get<CheckBox>("ShowPass").IsChecked.Value&&go.Content.ToString()=="套用並連線","click_filled_masked");};
         f.MockSaved(p);
         Assert(f.Get<ComboBox>("Choices").SelectedItem==p,"selected_personal_profile");
         f.AttachTray(true);
         var menu=f.tray.Menu;
+        Assert(menu.Items.Count==2&&menu.Items[1].Text=="結束"&&menu.Items[0].Text=="連線狀態：已斷線","tray_two_items");
         time.Start();w.Show();
         var msg=f.Get<TextBlock>("Status");
-        WaitUntil(()=>msg.Text.Contains("10 秒"),3000);
-        Assert(w.IsVisible&&calls==0,"login_shows_before_dial");
-        Assert(menu.Items.Count==2&&menu.Items[1].Text=="結束"&&menu.Items[0].Text=="連線狀態：已斷線","tray_two_items");
+        WaitUntil(()=>calls>0,3000);
+        Program.Log("test_dial_ms",(int)dialAt);
+        Assert(w.IsVisible&&calls==1&&clicks==1&&loads==1&&dialAt<3000,"login_immediate_click");
+        Assert(menu.Items[0].Text=="連線狀態：正在連線","tray_connecting");
+        Render(w,Path.Combine(folder,"autofill.png"));
         using(var appIcon=System.Drawing.Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location))
         using(var expected=appIcon.ToBitmap())
         using(var actual=f.tray.Picture.ToBitmap()){
@@ -154,18 +219,11 @@ static class Tests {
                     if(expected.GetPixel(x,y)!=actual.GetPixel(x,y)){match=false;break;}
             Assert(match,"tray_exe_pixels");
         }
-        Render(w,Path.Combine(folder,"countdown.png"));
-        WaitUntil(()=>msg.Text.Contains("9 秒"),2500);
-        Assert(calls==0,"no_early_dial");
         w.Close();
-        Assert(!w.IsVisible&&w.IsLoaded,"x_hides_while_counting");
+        Assert(!w.IsVisible&&w.IsLoaded,"x_hides_while_dialing");
         menu.Items[0].PerformClick();
         Assert(w.IsVisible,"tray_status_restores");
-        WaitUntil(()=>calls>0,13000);
-        Program.Log("test_dial_ms",(int)dialAt);
-        Assert(calls==1&&dialAt>=10000&&dialAt<13000,"login_ten_seconds");
-        Assert(menu.Items[0].Text=="連線狀態：正在連線","tray_connecting");
-        f.Login();Assert(calls==1,"no_duplicate_while_busy");
+        f.Login();Assert(calls==1&&clicks==1,"no_duplicate_while_busy");
         state=1;pending.SetResult(true);
         WaitUntil(()=>!w.IsVisible,2000);
         Assert(menu.Items[0].Text=="連線狀態：已連線","success_hides_connected");
@@ -175,52 +233,63 @@ static class Tests {
             menu.DrawToBitmap(bm,new Rectangle(0,0,bm.Width,bm.Height));
             bm.Save(Path.Combine(folder,"menu.png"),ImageFormat.Png);
         }
-        f.Restore();w.Close();Assert(!w.IsVisible,"x_to_tray");
+        f.Restore();
+        f.Get<CheckBox>("ShowPass").IsChecked=true;
+        Assert(f.Get<TextBox>("VisibleSecret").Text=="mock-secret","saved_password_reveal");
+        w.Close();Assert(!w.IsVisible,"x_to_tray");
+        Assert(field.Password=="mock-secret"&&f.Get<TextBox>("VisibleSecret").Text=="","remask_after_hide");
         f.Restore();
         f.Login();f.TestPulse();
         Assert(calls==1&&!w.IsVisible,"already_connected_no_dial");
         f.Restore();state=0;
         paused=true;f.Login();f.TestPulse();
         Assert(w.IsVisible&&calls==1&&msg.Text.Contains("暫停"),"paused_login");
-        paused=false;f.Login();f.Get<TextBox>("User").Text="edited@example.invalid";f.TestPulse();
-        Assert(calls==1&&msg.Text.Contains("取消"),"cancel_login");
-        f.DialSaved=delegate(Profile item){calls++;throw new DialError(651,"測試");};
+        paused=false;
+        var read=f.ReadSaved;
+        f.ReadSaved=profile=>{throw new Exception("無法載入帳密");};
         f.Login();f.TestPulse();
-        Assert(calls==2&&w.IsVisible&&msg.Text.Contains("651")&&msg.Text.Contains("5 秒"),"failure_visible_retry");
-        f.DialSaved=delegate(Profile item){calls++;throw new DialError(691,"測試");};
+        Assert(clicks==1&&calls==1&&msg.Text.Contains("無法載入"),"no_click_on_load_failure");
+        f.ReadSaved=read;
+        f.ConnectAsync=delegate{calls++;throw new DialError(651,"測試");};
+        f.Login();
+        Assert(calls==2&&clicks==2&&w.IsVisible&&msg.Text.Contains("651")&&msg.Text.Contains("5 秒"),"failure_visible_retry");
+        f.DialSaved=delegate{calls++;throw new DialError(691,"測試");};
         f.TestPulse();f.TestPulse();
         Assert(calls==3&&paused&&w.IsVisible&&msg.Text.Contains("691"),"auth_stops");
         paused=false;o.Auto=false;
         f.Login();f.TestPulse();
         Assert(calls==3&&!w.IsVisible,"retry_only_waits");
         state=1;f.TestPulse();state=0;
-        f.DialSaved=delegate(Profile item){calls++;state=1;return System.Threading.Tasks.Task.FromResult(true);};
+        f.DialSaved=delegate{calls++;state=1;return System.Threading.Tasks.Task.FromResult(true);};
         f.TestPulse();
         Assert(calls==4&&!w.IsVisible&&menu.Items[0].Text.Contains("已連線"),"retry_after_disconnect");
-        state=0;o.Auto=true;f.Login();
-        f.ReadPersonal=()=>null;f.TestPulse();
-        Assert(calls==4&&w.IsVisible,"changed_settings_cancel");
-        f.ReadPersonal=()=>o;
-        f.Login();
+        state=0;o.Auto=true;
+        f.ReadSaved=profile=>{f.ReadPersonal=()=>null;return read(profile);};
+        f.Login();f.TestPulse();
+        Assert(calls==4&&w.IsVisible&&!paused,"changed_settings_cancel");
+        f.ReadPersonal=()=>o;f.ReadSaved=read;
+        user.Text="edited@example.invalid";f.Login();
+        Assert(calls==4&&user.Text=="edited@example.invalid","no_overwrite_edits");
         menu.Items[1].PerformClick();
         Assert(!w.IsVisible&&menu.IsDisposed&&f.TestStopped,"exit_disposes_tray");
-        f.TestPulse();Assert(calls==4,"exit_cancels_countdown");
+        f.TestPulse();Assert(calls==4,"exit_cancels_monitor");
         var second=new Form(true);
         var sw=second.Win;
         sw.ShowInTaskbar=false;sw.ShowActivated=false;sw.WindowStartupLocation=WindowStartupLocation.Manual;
         sw.Left=-5000;sw.Top=-5000;
         second.MockSaved(p);
-        second.ReadPersonal=()=>o;second.IsPaused=()=>false;
+        second.ReadPersonal=()=>o;second.IsPaused=()=>false;second.ReadSaved=read;
         second.StateOf=profile=>0;
         var busyDial=new System.Threading.Tasks.TaskCompletionSource<bool>();
-        second.DialSaved=delegate(Profile item){calls++;return busyDial.Task;};
-        second.AttachTray(true);sw.Show();
-        WaitUntil(()=>second.Get<TextBlock>("Status").Text.Contains("10 秒"),3000);
-        var attempt=second.ForcePoll();
-        Assert(!attempt.IsCompleted&&calls==5,"busy_dial");
+        second.ConnectAsync=delegate{calls++;return busyDial.Task;};
+        second.AttachTray(false);sw.Show();
+        WaitUntil(()=>second.TestStarted,3000);
+        Assert(calls==4,"manual_open_no_auto_submit");
+        second.Login();
+        Assert(calls==5,"busy_dial");
         sw.Close();Assert(!sw.IsVisible&&!second.tray.Menu.IsDisposed,"x_during_dial");
         second.Quit();busyDial.SetResult(true);
-        WaitUntil(()=>attempt.IsCompleted,2000);attempt.GetAwaiter().GetResult();
+        WaitUntil(()=>second.tray.Menu.IsDisposed,2000);
         Assert(second.TestStopped&&second.tray.Menu.IsDisposed,"exit_after_pending_dial");
     }
 }
@@ -228,9 +297,8 @@ sealed partial class Form {
     internal void MockSaved(Profile p){
         items.Add(p);choices.Items.Refresh();choices.SelectedItem=p;
         existing.IsChecked=true;
-        savedUser="sample@example.invalid";user.Text=savedUser;Hints();
     }
     internal void TestPulse(){due=0;nextPoll=0;Poll().GetAwaiter().GetResult();}
-    internal System.Threading.Tasks.Task ForcePoll(){due=0;nextPoll=0;return Poll();}
+    internal bool TestStarted {get{return started;}}
     internal bool TestStopped {get{return exiting&&!clock.IsEnabled;}}
 }

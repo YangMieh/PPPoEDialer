@@ -9,7 +9,7 @@ $qa
 $fw=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $ui=Join-Path $qa 'DialerUiTests.exe'
 $refs=@('System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Forms.dll','Microsoft.CSharp.dll','System.Xaml.dll',"$fw\WPF\WindowsBase.dll","$fw\WPF\PresentationFramework.dll","$fw\WPF\PresentationCore.dll") | ForEach-Object {"/reference:$_"}
-& "$fw\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /main:Tests /win32icon:Assets\app.ico /resource:src\Main.xaml,Main.xaml "/out:$ui" $refs src\Program.cs src\Tray.cs src\Worker.cs src\Ras.cs tests\Tests.cs
+& "$fw\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /main:Tests /win32icon:Assets\app.ico /resource:src\Main.xaml,Main.xaml "/out:$ui" $refs src\Program.cs src\Tray.cs src\Worker.cs src\Ras.cs src\Credentials.cs /reference:System.Security.dll tests\Tests.cs
 if($LASTEXITCODE){throw 'UI harness compilation failed'}
 $proc=Start-Process -FilePath $ui -ArgumentList ('"{0}"' -f $qa) -PassThru -WindowStyle Hidden
 if(!$proc.WaitForExit(50000)){throw 'Test timed out'}
@@ -30,7 +30,7 @@ for($x=0;$x -lt $got.Width;$x++){for($y=0;$y -lt $got.Height;$y++){if($got.GetPi
 # Verify real COM error mapping and task XML without registering or starting a task.
 $fw=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $check=Join-Path $qa 'TaskCheck.exe'
-& "$fw\csc.exe" /nologo /target:exe /platform:x64 /codepage:65001 "/out:$check" /reference:Microsoft.CSharp.dll /reference:System.Xml.dll tests\TaskCheck.cs src\Worker.cs src\Ras.cs
+& "$fw\csc.exe" /nologo /target:exe /platform:x64 /codepage:65001 "/out:$check" /reference:Microsoft.CSharp.dll /reference:System.Xml.dll tests\TaskCheck.cs src\Worker.cs src\Ras.cs src\Credentials.cs /reference:System.Security.dll
 if($LASTEXITCODE){throw 'Scheduler test compilation failed'}
 & $check $exe | Tee-Object -FilePath (Join-Path $qa 'scheduler.log')
 if($LASTEXITCODE){throw 'Scheduler tests failed'}

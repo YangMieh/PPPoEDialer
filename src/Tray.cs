@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Threading;
 using System.Security.Principal;
 using Forms=System.Windows.Forms;
@@ -63,17 +64,15 @@ sealed partial class Form {
     internal DialerTray tray;
     readonly DispatcherTimer clock=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(200)};
     readonly Stopwatch elapsed=new Stopwatch();
-    const int WaitSeconds=10;
     long due,nextPoll;
-    int shown;
-    bool exiting,submitting,initial,monitor,started,counting;
+    bool exiting,submitting,initial,monitor,started;
     RetryPolicy policy=new RetryPolicy();
     Options plan;
     // The off-screen UI tests inject a fake connection, settings and clock-independent RAS state.
     internal Func<Profile,int> StateOf=Ras.State;
     internal Func<Options> ReadPersonal=delegate{return Options.Read(false);};
     internal Func<bool> IsPaused=delegate{return Options.Flag(false,"Paused");};
-    internal Func<Profile,Task> DialSaved=p=>Task.Run(()=>Connect(p,null,null,false));
+    internal Func<Profile,Task> DialSaved=p=>Task.Run(()=>Worker.DialStored(p));
     internal Action PauseDial=delegate{Options.Pause(false,true);};
     internal void AttachTray(bool login){
         tray=new DialerTray(test,Restore,Quit,RefreshTray);
@@ -81,14 +80,14 @@ sealed partial class Form {
             if(!exiting){e.Cancel=true;HideToTray();}
         };
         Win.Closed+=delegate{clock.Stop();exiting=true;tray.Dispose();};
-        // Do not cancel the login timer for title bar actions, focus or clicks on blank space.
-        foreach(var field in new[]{entry,user,visible})field.TextChanged+=delegate{CancelCountdown();};
-        secret.PasswordChanged+=delegate{CancelCountdown();};
-        foreach(var option in new[]{show,remember,auto,boot,retry})option.Click+=delegate{CancelCountdown();};
-        choices.DropDownOpened+=delegate{CancelCountdown();};
-        choices.SelectionChanged+=delegate{CancelCountdown();};
-        create.Click+=delegate{CancelCountdown();};existing.Click+=delegate{CancelCountdown();};
-        manage.Click+=delegate{CancelCountdown();};
+        // Editing after a failed initial attempt cancels pending startup retries.
+        foreach(var field in new[]{entry,user,visible})field.TextChanged+=delegate{CancelInitial();};
+        secret.PasswordChanged+=delegate{CancelInitial();};
+        foreach(var option in new[]{show,remember,auto,boot,retry})option.Click+=delegate{CancelInitial();};
+        choices.DropDownOpened+=delegate{CancelInitial();};
+        choices.SelectionChanged+=delegate{CancelInitial();};
+        create.Click+=delegate{CancelInitial();};existing.Click+=delegate{CancelInitial();};
+        manage.Click+=delegate{CancelInitial();};
         clock.Tick+=async delegate{await Poll();};
         Win.ContentRendered+=delegate{
             if(started)return;
@@ -106,36 +105,42 @@ sealed partial class Form {
             if(!o.Auto){HideToTray();return;}
             if(!Win.IsVisible)Restore();
             if(IsPaused()){
-                monitor=initial=counting=false;
+                monitor=initial=false;
                 Program.Log("login_paused",1);
                 Status("自動撥號已暫停，請確認後重新套用。",1);
                 return;
             }
-            Program.Log("login_countdown",WaitSeconds);
-            Count();
-        }catch(Exception ex){monitor=initial=counting=false;Error(ex);}
+            if(IsNew||Selected==null||Selected.Id!=o.Item.Id||Selected.Shared||dirty){
+                initial=monitor=false;
+                Status("請確認個人連線和帳密，再按「套用並連線」。",1);
+                Program.Log("login_selection_changed",1);return;
+            }
+            if(!Active())return;
+            Fill(ReadSaved(Selected));
+            Program.Log("credentials_loaded",0);
+            if(StateOf(Selected)==1){
+                Program.Log("already_connected",0);Status("已連線",2);
+                monitor=o.Retry;Connected(true);return;
+            }
+            automaticClick=o;
+            try{go.RaiseEvent(new RoutedEventArgs(Button.ClickEvent,go));}
+            finally{automaticClick=null;}
+        }catch(Exception ex){monitor=initial=false;Program.Log("login_load_error",ex.HResult);Error(ex);}
     }
     void Watch(Options o,bool login,bool alreadyConnected){
         plan=o;policy=new RetryPolicy();
         if(alreadyConnected)policy.Connected();
         bool personal=o!=null&&o.Enabled&&!o.Machine;
-        counting=initial=personal&&login&&o.Auto;
+        initial=personal&&login&&o.Auto;
         monitor=personal&&(initial||o.Retry);
-        shown=-1;nextPoll=0;
-        due=elapsed.ElapsedMilliseconds+(initial?WaitSeconds*1000:0);
+        nextPoll=due=0;
     }
     void StopWatching(bool all){
-        if(plan!=null&&plan.Machine==all){initial=monitor=counting=false;plan=null;}
+        if(plan!=null&&plan.Machine==all){initial=monitor=false;plan=null;}
     }
-    void Count(){
-        int left=(int)Math.Ceiling((due-elapsed.ElapsedMilliseconds)/1000.0);
-        if(left>0&&shown!=left){
-            shown=left;Status("登入完成，"+left+" 秒後自動撥號",3);
-        }
-    }
-    void CancelCountdown(){
-        if(!initial||busy||exiting)return;
-        initial=monitor=counting=false;
+    void CancelInitial(){
+        if(!initial||busy||exiting||editing||masking)return;
+        initial=monitor=false;
         Program.Log("login_cancelled",0);
         Status("已取消本次自動撥號，按「套用並連線」可立即連線。",0);
     }
@@ -154,7 +159,7 @@ sealed partial class Form {
     public void SessionEnding(){exiting=true;clock.Stop();}
     internal void Quit(){
         if(exiting)return;
-        exiting=true;clock.Stop();monitor=initial=counting=false;
+        exiting=true;clock.Stop();monitor=initial=false;
         Program.Log("tray_exit",busy?1:0);
         if(!busy&&!submitting)Win.Close();
     }
@@ -165,7 +170,7 @@ sealed partial class Form {
         else nextPoll=0;
     }
     void Connected(bool hide){
-        policy.Connected();initial=counting=false;
+        policy.Connected();initial=false;
         if(tray!=null)tray.Update(1);
         if(hide&&!exiting&&tray!=null)HideToTray();
     }
@@ -178,7 +183,7 @@ sealed partial class Form {
         if(!monitor||plan==null)return false;
         var current=ReadPersonal();
         if(current==null||!current.Enabled||current.Token!=plan.Token||current.Item.Id!=plan.Item.Id||IsPaused()){
-            monitor=initial=counting=false;
+            monitor=initial=false;
             Program.Log("monitor_stopped",0);
             Status("自動撥號已暫停或設定已變更，請確認設定。",1);
             return false;
@@ -186,7 +191,6 @@ sealed partial class Form {
         return true;
     }
     void Failure(Exception e){
-        counting=false;
         var d=e as DialError;
         int code=d==null?e.HResult:d.Code;
         Program.Log("dial_error",code);
@@ -205,15 +209,12 @@ sealed partial class Form {
     async Task Poll(){
         if(exiting||busy||submitting)return;
         long now=elapsed.ElapsedMilliseconds;
-        if(counting&&now<due)Count();
-        if(now<nextPoll&&!(counting&&now>=due))return;
+        if(now<nextPoll)return;
         nextPoll=now+3000;
         try{
             var p=Target;
             if(p==null){tray.Update(0);return;}
             bool active=Active();
-            if(counting&&now<due){RefreshTray();return;}
-            counting=false;
             int state=StateOf(p);
             tray.Update(state);
             if(active&&state==1){

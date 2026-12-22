@@ -14,7 +14,7 @@ if(Get-Process -Name PPPoEDialer -ErrorAction SilentlyContinue | Where-Object {$
 if(Test-Path -LiteralPath $exe){$snapshot=Join-Path $PSScriptRoot ('qa\build-'+[guid]::NewGuid());New-Item -ItemType Directory -Path $snapshot | Out-Null;Copy-Item -LiteralPath $exe,'.\src\app.manifest' -Destination $snapshot}
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'src\app.manifest'),$manifest)
 $refs=@('System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Forms.dll','Microsoft.CSharp.dll','System.Xaml.dll',"$fw\WPF\WindowsBase.dll","$fw\WPF\PresentationFramework.dll","$fw\WPF\PresentationCore.dll") | ForEach-Object {"/reference:$_"}
-& "$fw\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /win32icon:Assets\app.ico /win32manifest:src\app.manifest /resource:src\Main.xaml,Main.xaml /out:dist\PPPoEDialer.exe $refs src\Program.cs src\Tray.cs src\Worker.cs src\Ras.cs
+& "$fw\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /win32icon:Assets\app.ico /win32manifest:src\app.manifest /resource:src\Main.xaml,Main.xaml /out:dist\PPPoEDialer.exe $refs src\Program.cs src\Tray.cs src\Worker.cs src\Ras.cs src\Credentials.cs /reference:System.Security.dll
 if($LASTEXITCODE){throw 'Build failed'}
 if([Diagnostics.FileVersionInfo]::GetVersionInfo($exe).FileVersion -ne "$ver.0"){throw 'Wrong version'}
 "Built $exe v$ver"

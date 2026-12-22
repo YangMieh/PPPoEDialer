@@ -112,10 +112,16 @@ sealed class Options {
         previous.Auto=false;previous.Retry=false;previous.Token=Guid.NewGuid().ToString("N");previous.Write();
     }
     public static void Stop(bool machine){Disable(Read(machine));}
+    public static void ClearCredentials(Profile p){
+        var current=Read(p.Shared);
+        if(current!=null&&current.Item.Id==p.Id)CredentialStore.For(p).Forget();
+        // Clear any v1.0.4 credentials left in the Windows phone book as well.
+        Ras.Save(p,null,null,true);
+    }
     public static void Forget(Options o){
         Ras.Verify(o.Item);
         Disable(o);
-        Ras.Save(o.Item,null,null,true);
+        ClearCredentials(o.Item);
         o.Remember=false;o.Auto=false;o.Retry=false;o.Write();Program.Log("forget",0);
     }
     public void Apply(){
@@ -152,6 +158,15 @@ sealed class RetryPolicy {
     }
 }
 static class Worker {
+    internal static void DialStored(Profile p){
+        Ras.Verify(p);
+        DialStored(p,CredentialStore.For(p).Required,Ras.Dial);
+    }
+    internal static void DialStored(Profile p,Func<Profile,DialCredentials> read,Action<Profile,string,string> dial){
+        var data=read(p);
+        Program.Log("credentials_loaded",p.Shared?1:0);
+        dial(p,data.Account,data.Password);
+    }
     public static bool Link(){
         return NetworkInterface.GetAllNetworkInterfaces().Any(a=>a.OperationalStatus==OperationalStatus.Up &&
             (a.NetworkInterfaceType==NetworkInterfaceType.Ethernet||a.NetworkInterfaceType==NetworkInterfaceType.Wireless80211||
@@ -169,7 +184,7 @@ static class Worker {
                 if(state==1){next=DateTime.MinValue;if(!o.Retry)return;}
                 if(policy.Need(o.Auto,o.Retry,pause,state)&&DateTime.UtcNow>=next&&Link()){
                     Program.Log("worker_dial",0);
-                    Ras.Dial(o.Item,null,null);policy.Connected();
+                    DialStored(o.Item);policy.Connected();
                     Program.Log("connected",0);if(!o.Retry)return;
                 }
             }catch(DialError e){
