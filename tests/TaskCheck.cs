@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Security.Principal;
 using System.Runtime.InteropServices;
@@ -84,6 +84,7 @@ class TaskCheck {
                 dynamic def=Options.BuildDefinition(scheduler,machine,sid,kind,args[0]);
                 string xml=def.XmlText;
                 Check(xml.Contains(machine?"<BootTrigger":"<LogonTrigger")&&xml.Contains("<Arguments>--"+mode+"</Arguments>"),mode+"_definition");
+                Check(!machine||(xml.Contains("<EventTrigger")&&xml.Contains("Microsoft-Windows-Kernel-Boot")&&xml.Contains("<LogonTrigger")),mode+"_fast_startup_triggers");
                 Check((int)def.Principal.RunLevel==1,mode+"_highest");
                 string expected=machine?"S-1-5-18":sid;
                 Check((int)def.Principal.LogonType==kind&&ResolveSid((string)def.Principal.UserId)==expected,mode+"_principal");

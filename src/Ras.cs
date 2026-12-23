@@ -1,9 +1,11 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
 sealed class Profile {
     public string Name, Book;
@@ -14,7 +16,8 @@ sealed class Profile {
 sealed class DialError : Exception {
     public int Code;
     public DialError(int c,string op) : base(op+"  ·  "+c+"  "+Explain(c)){Code=c;}
-    static string Explain(int c){
+    public static bool Denied(int c){return c==691||(c>=646&&c<=649)||c==709||c==1326||c==1909;}
+    public static string Explain(int c){
       switch(c){
         case 5:return "請確認系統管理員權限";
         case 623:return "找不到指定的寬頻連線";
@@ -77,7 +80,11 @@ static class Ras {
         if(e==603&&n>6724&&n<16777216){data=Buf(6724,n);e=RasGetEntryPropertiesW(book,name,data,ref n,IntPtr.Zero,IntPtr.Zero);}
         Check(e,"讀取寬頻設定");return data;
     }
-    static bool IsBroadband(byte[] b){return Num(b,3496)==5&&String.Equals(Str(b,1892,16),"PPPoE",StringComparison.OrdinalIgnoreCase);}
+    // The device type is empty until the demand-start RasMan service runs, which is usual right after boot. Dialing starts it.
+    internal static bool IsPppoe(string type,string device){
+        return type.Length>0?String.Equals(type,"PPPoE",StringComparison.OrdinalIgnoreCase):device.IndexOf("PPPOE",StringComparison.OrdinalIgnoreCase)>=0;
+    }
+    internal static bool IsBroadband(byte[] b){return Num(b,3496)==5&&IsPppoe(Str(b,1892,16),Str(b,1926,128));}
     public static List<Profile> Profiles(){
         int count;
         var b=ListData(1048,delegate(byte[] a,ref int n,out int c){return RasEnumEntriesW(null,null,a,ref n,out c);},out count);
@@ -94,7 +101,8 @@ static class Ras {
     }
     public static void Verify(Profile q){
         var data=Entry(q.Book,q.Name);
-        if(!IsBroadband(data)||q.Id==Guid.Empty||GuidAt(data,3508)!=q.Id)throw new Exception("連線項目已變更，請重新選取");
+        int bad=(IsBroadband(data)?0:1)|(q.Id==Guid.Empty||GuidAt(data,3508)!=q.Id?2:0);
+        if(bad!=0){Program.Log("entry_mismatch",bad);throw new Exception("連線項目已變更，請重新選取");}
     }
     public static string Device(){
         int count;var b=ListData(296,RasEnumDevicesW,out count);
@@ -123,6 +131,15 @@ static class Ras {
         if(e!=0 || (Num(b,4)&3)!=3){Array.Clear(b,0,b.Length);Check(e,"讀取已儲存的帳密");throw new Exception("請輸入寬頻帳號與密碼");}
         return b;
     }
+    // Account name only. Windows may keep it without a password.
+    public static string Account(Profile p){
+        foreach(int mask in p.Shared?new[]{9,1}:new[]{1}){
+            var b=Buf(1068);Put(b,4,mask);
+            try{if(RasGetCredentialsW(p.Book,p.Name,b)==0&&(Num(b,4)&1)!=0){string s=Str(b,8,256);if(s.Length>0)return s;}}
+            finally{Array.Clear(b,0,b.Length);}
+        }
+        return "";
+    }
     public static string SavedUser(Profile p){
         var b=Load(p);try{return Str(b,8,256);}finally{Array.Clear(b,0,b.Length);}
     }
@@ -134,16 +151,36 @@ static class Ras {
             if(!forget&&SavedUser(p).Length==0)throw new Exception("Windows 未儲存認證，請檢查系統原則");
         }finally{Array.Clear(b,0,b.Length);}
     }
-    // 0 disconnected, 1 connected, 2 transitioning
-    public static int State(Profile p){
+    // Every PPPoE session on this computer, whichever phone book entry it came from.
+    internal sealed class Session {
+        public IntPtr Handle;public string Name;public Guid Id;public bool Up;
+    }
+    internal static List<Session> Sessions(){
         int count;var data=ListData(1388,RasEnumConnectionsW,out count);
+        var list=new List<Session>();
         for(int i=0;i<count;i++){
-            int k=i*1388;Guid id=GuidAt(data,k+1344);
-            if(id==Guid.Empty ? !(String.Equals(Str(data,k+12,256),p.Name,StringComparison.OrdinalIgnoreCase)&&String.Equals(Str(data,k+818,260),p.Book,StringComparison.OrdinalIgnoreCase)) : id!=p.Id)continue;
-            var status=Buf(608);Check(RasGetConnectStatusW(new IntPtr(BitConverter.ToInt64(data,k+4)),status),"讀取撥號狀態");
-            return Num(status,4)==0x2000?1:2;
+            int k=i*1388;
+            if(!IsPppoe(Str(data,k+526,16),Str(data,k+560,128)))continue;
+            var s=new Session{Handle=new IntPtr(BitConverter.ToInt64(data,k+4)),Name=Str(data,k+12,256),Id=GuidAt(data,k+1344)};
+            var status=Buf(608);int e=RasGetConnectStatusW(s.Handle,status);
+            if(e==6||e==668)continue; // Closed since enumeration.
+            Check(e,"讀取撥號狀態");
+            s.Up=Num(status,4)==0x2000;list.Add(s);
         }
-        return 0;
+        return list;
+    }
+    // 0 disconnected, 1 connected, 2 transitioning
+    public static int Line(){
+        var list=Sessions();
+        return list.Any(s=>s.Up)?1:list.Count>0?2:0;
+    }
+    public static void HangUp(bool pendingOnly){
+        foreach(var s in Sessions()){
+            if(pendingOnly&&s.Up)continue;
+            RasHangUpW(s.Handle);
+            // The port is released only after the handle becomes invalid.
+            for(int i=0;i<50&&RasGetConnectStatusW(s.Handle,Buf(608))==0;i++)System.Threading.Thread.Sleep(100);
+        }
     }
     public static byte[] Params(Profile p,string user,string pass){
         var b=Buf(2120);Set(b,4,p.Name,256);
@@ -153,14 +190,21 @@ static class Ras {
         }else{Set(b,1034,user,256);Set(b,1548,pass,256);}
         return b;
     }
+    // Shared by the window (administrator) and the worker (SYSTEM), whichever dials first.
+    internal static System.Threading.Mutex NewGate(Guid id){
+        var acl=new MutexSecurity();
+        foreach(var kind in new[]{WellKnownSidType.LocalSystemSid,WellKnownSidType.BuiltinAdministratorsSid})
+            acl.AddAccessRule(new MutexAccessRule(new SecurityIdentifier(kind,null),MutexRights.FullControl,AccessControlType.Allow));
+        bool made;return new System.Threading.Mutex(false,@"Global\YangMieh.PPPoEDialer."+id.ToString("N"),out made,acl);
+    }
     public static void Dial(Profile p,string user,string pass){
-        using(var gate=new System.Threading.Mutex(false,@"Global\YangMieh.PPPoEDialer."+p.Id.ToString("N"))){
+        using(var gate=NewGate(p.Id)){
             bool held=false;
             try{
                 try{held=gate.WaitOne(0);}catch(System.Threading.AbandonedMutexException){held=true;}
                 if(!held)throw new DialError(600,"正在撥號");
                 Verify(p);
-                if(State(p)!=0)throw new DialError(600,"連線狀態已變更");
+                if(Line()!=0)throw new DialError(600,"連線狀態已變更");
                 DialNow(p,user,pass);
             }finally{if(held)gate.ReleaseMutex();}
         }
